@@ -1,15 +1,24 @@
 # main.py
 
-from pathlib import Path
-from typing import List, Tuple
-from pathlib import Path
-from typing import Dict, List, Union, Tuple, Optional
-from PIL import Image
-import numpy as np
 from category import Category, CategoryMapping
-from image_utils import load_image_rgb, save_image_png_local
+from pp_center_crop import pp_center_crop
+from pp_category_merge_and_rename import pp_category_merge_and_rename
+from pp_split import pp_split
+from pp_train_balance_lossless import pp_train_balance_lossless
 
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
+# -------------------------------------------------------------------------
+# Preprocessing toggles
+# -------------------------------------------------------------------------
+
+DO_CENTER_CROP = False
+
+DO_MERGE_TRINARY = False
+DO_MERGE_LEUKEMIA = False
+
+DO_SPLIT_AND_BALANCE_TRINARY = True
+DO_SPLIT_AND_BALANCE_LEUKEMIA = True
+
+ALLOWED_EXTENSIONS = [".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"]
 
 CATEGORIES_INITIAL: list[Category] = [
     # --- Malignant / Leukemia-related ---
@@ -42,42 +51,234 @@ CATEGORIES_INITIAL: list[Category] = [
 def main():
     print("rock and roll, baby")
 
-    directory_categories_base = "Step A - [Base Data]"
+    directory_categories_base = "stage_00_original"
 
-    directory_categories_center_cropped = "Step B - [Center Cropped]"
-    directory_categories_deduplicated = "Step C - [Deduplicated]"
-    directory_categories_duplicates = "Step C - [Duplicates]"
+    directory_categories_center_cropped = "stage_10_cropped_center"
 
-    directory_categories_merged_trinary = "Step D-A - [Merged Trinary]"
-    directory_categories_merged_leukemia_specific = "Step D-B - [Merged Leukemia]"
-    directory_categories_merged_blasts = "Step D-C - [Merged Blasts]"
 
-    directory_test_trinary = "Step E-A - [Trinary Test]"
-    directory_train_trinary = "Step E-A - [Trinary Train]"
-    
-    directory_test_leukemia = "Step E-B - [Leukemia Test]"
-    directory_train_leukemia = "Step E-B - [Leukemia Train]"
-    
-    directory_test_merged_blasts = "Step E-C - [Blasts Merged Test]"
-    directory_train_merged_blasts = "Step E-C - [Blasts Merged Train]"
-    
+    directory_categories_merged_trinary = "stage_20_merged_trinary"
+    directory_categories_merged_leukemia_specific = "stage_21_merged_leukemia"
 
-    # --- sanity check: image_utils load + save ---
 
-    example_image = (
-        "/Users/naraptis/Desktop/WranglingExercise2/"
-        "[[ Step A - Original Data]]/eosinophil/eosinophil_2421.jpg"
-    )
+    # --- Trinary split ---
+    directory_train_trinary = "stage_30_split_trinary_train"
+    directory_val_trinary   = "stage_31_split_trinary_val"
+    directory_test_trinary  = "stage_32_split_trinary_test"
+    directory_train_trinary_balanced  = "stage_33_split_trinary_train_balanced"
 
-    img = load_image_rgb(example_image)
+    # --- Leukemia-specific split ---
+    directory_train_leukemia = "stage_34_split_leukemia_train"
+    directory_val_leukemia   = "stage_35_split_leukemia_val"
+    directory_test_leukemia  = "stage_36_split_leukemia_test"
+    directory_train_leukemia_balanced = "stage_37_split_leukemia_train_balanced"
 
-    save_image_png_local(
-        image=img,
-        subdirectory="junk_a/junk_b/junk_c",
-        file_name="my_name",
-    )
 
-    print("✔ image_utils load/save sanity check complete")
+
+    if DO_CENTER_CROP:
+        pp_center_crop(
+            CATEGORIES_INITIAL,
+            90,
+            directory_categories_base,
+            directory_categories_center_cropped,
+            list(ALLOWED_EXTENSIONS),
+        )
+
+    # ---- Category lookup table (folder -> Category) ----
+    category_table: dict[str, Category] = {category.folder: category for category in CATEGORIES_INITIAL}
+
+    if len(category_table) != len(CATEGORIES_INITIAL):
+        raise ValueError("Duplicate folder detected in CATEGORIES_INITIAL.")
+
+    # -------------------------------------------------------------------------
+    # Step C-A: Trinary merge (malignant / benign / unclear)
+    # -------------------------------------------------------------------------
+
+    category_mappings_trinary: list[CategoryMapping] = [
+        CategoryMapping(
+            name="malignant",
+            original_categories=[
+                # Leukemia / malignant-ish buckets in *your current CATEGORIES_INITIAL*
+                category_table["hairy_cell"],
+                category_table["myeloblast"],
+                category_table["lymphocyte_neoplastic"],
+                category_table["promyelocyte_atypical"],
+                category_table["normoblast"],  # context dependent, but keep out of benign
+            ],
+        ),
+        CategoryMapping(
+            name="benign",
+            original_categories=[
+                category_table["basophil"],
+                category_table["eosinophil"],
+                category_table["lymphocyte"],
+                category_table["lymphocyte_large_granular"],
+                category_table["lymphocyte_reactive"],
+                category_table["metamyelocyte"],
+                category_table["myelocyte"],
+                category_table["monocyte"],
+                category_table["neutrophil_band"],
+                category_table["neutrophil_segmented"],
+                category_table["plasma_cell"],
+                category_table["promyelocyte"],
+            ],
+        ),
+        CategoryMapping(
+            name="unclear",
+            original_categories=[
+                # Your only explicit artifact-like bucket in CATEGORIES_INITIAL
+                category_table["smudge_cell"],
+            ],
+        ),
+    ]
+
+    if DO_MERGE_TRINARY:
+        pp_category_merge_and_rename(
+            category_mappings=category_mappings_trinary,
+            directory_input=directory_categories_center_cropped,
+            directory_output=directory_categories_merged_trinary,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Step C-B: Leukemia-specific merge (more granular malignant buckets)
+    # -------------------------------------------------------------------------
+
+    category_mappings_leukemia_specific: list[CategoryMapping] = [
+        # High urgency / APL-ish suspicion signal
+        CategoryMapping(
+            name="apl_suspicious",
+            original_categories=[
+                category_table["promyelocyte_atypical"],
+            ],
+        ),
+
+        # AML-ish (broad)
+        CategoryMapping(
+            name="aml_like",
+            original_categories=[
+                category_table["myeloblast"],
+                category_table["promyelocyte_atypical"],
+            ],
+        ),
+
+        # CLL / indolent lymphoid malignancy-ish
+        CategoryMapping(
+            name="cll_like_or_neoplastic_lymphoid",
+            original_categories=[
+                category_table["hairy_cell"],
+                category_table["lymphocyte_neoplastic"],
+            ],
+        ),
+
+        # Erythroid stress / marrow involvement signal (not leukemia by itself)
+        CategoryMapping(
+            name="erythroid_nrbcs",
+            original_categories=[
+                category_table["normoblast"],
+            ],
+        ),
+
+        # Negative class
+        CategoryMapping(
+            name="benign_mature_reactive",
+            original_categories=[
+                category_table["basophil"],
+                category_table["eosinophil"],
+                category_table["lymphocyte"],
+                category_table["lymphocyte_large_granular"],
+                category_table["lymphocyte_reactive"],
+                category_table["metamyelocyte"],
+                category_table["myelocyte"],
+                category_table["monocyte"],
+                category_table["neutrophil_band"],
+                category_table["neutrophil_segmented"],
+                category_table["plasma_cell"],
+                category_table["promyelocyte"],
+            ],
+        ),
+
+        CategoryMapping(
+            name="unclear_artifact_smudge",
+            original_categories=[
+                category_table["smudge_cell"],
+            ],
+        ),
+    ]
+
+    if DO_MERGE_LEUKEMIA:
+        pp_category_merge_and_rename(
+            category_mappings=category_mappings_leukemia_specific,
+            directory_input=directory_categories_center_cropped,
+            directory_output=directory_categories_merged_leukemia_specific,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+    # -------------------------------------------------------------------------
+    # Derived categories for split steps
+    # -------------------------------------------------------------------------
+
+    categories_trinary: list[Category] = [
+        Category.with_mapping(mapping)
+        for mapping in category_mappings_trinary
+    ]
+
+    categories_leukemia: list[Category] = [
+        Category.with_mapping(mapping)
+        for mapping in category_mappings_leukemia_specific
+    ]
+
+    # -------------------------------------------------------------------------
+    # Step D: Split train / val / test
+    # -------------------------------------------------------------------------
+
+    if DO_SPLIT_AND_BALANCE_TRINARY:
+        pp_split(
+            categories=categories_trinary,
+            directory_input=directory_categories_merged_trinary,
+            directory_output_train=directory_train_trinary,
+            directory_output_val=directory_val_trinary,
+            directory_output_test=directory_test_trinary,
+            split_ratio_train=0.80,
+            split_ratio_val=0.10,
+            split_ratio_test=0.10,
+            random_seed=1337,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+        pp_train_balance_lossless(
+            categories=categories_trinary,
+            directory_input_train=directory_train_trinary,
+            directory_output_train_balanced=directory_train_trinary_balanced,
+            target_count_per_category=5000,
+            random_seed=1337,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+    if DO_SPLIT_AND_BALANCE_LEUKEMIA:
+        pp_split(
+            categories=categories_leukemia,
+            directory_input=directory_categories_merged_leukemia_specific,
+            directory_output_train=directory_train_leukemia,
+            directory_output_val=directory_val_leukemia,
+            directory_output_test=directory_test_leukemia,
+            split_ratio_train=0.80,
+            split_ratio_val=0.10,
+            split_ratio_test=0.10,
+            random_seed=1337,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+        pp_train_balance_lossless(
+            categories=categories_leukemia,
+            directory_input_train=directory_train_leukemia,
+            directory_output_train_balanced=directory_train_leukemia_balanced,
+            target_count_per_category=5000,
+            random_seed=1337,
+            allowed_extensions=list(ALLOWED_EXTENSIONS),
+        )
+
+
 
 
 
